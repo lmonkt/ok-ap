@@ -6,7 +6,7 @@ from unittest.mock import patch
 from ok.feature.Box import Box
 
 from src.data.home_buildings import HomeBuilding
-from src.data.home_orders import FOOD_PRIORITIES, output_ids
+from src.data.home_orders import FOOD_PRIORITIES, TERMINAL_RECIPES, output_ids
 from src.data.home_tabs import Order
 from src.home import optimization as opt
 from src.home import planner
@@ -304,3 +304,154 @@ class PlanningTests(unittest.TestCase):
         self.assertFalse(planner.Plan((), Counter({300000: 1}), "optimal", None).incomplete)
         self.assertTrue(planner.Plan((), Counter(), "unknown", None).incomplete)
         self.assertTrue(planner.Plan((), Counter(), "optimal", None, degradation=1).incomplete)
+
+    def test_isolated_snapshot_and_component_decomposition_skip_unrelated_requests(self):
+        stew = next(k for k, v in FOOD_PRIORITIES.items() if v == "high" and 9001401 in output_ids(k))
+        data = state(
+            {
+                300000: 90,
+                313011: 100,
+                701: 2000,
+                353007: 96,
+                353012: 48,
+                303018: 24,
+                353002: 40,
+                353005: 30,
+                1400503: 40,
+                1400403: 80,
+                1400303: 40,
+                400603: 40,
+            },
+            (stew, 15),
+        )
+        self.assertEqual(planner.isolated_snapshot(data, 350000)["requests"], [])
+        self.assertEqual(planner.isolated_snapshot(data, 50133)["requests"], [])
+        self.assertEqual(len(planner.isolated_snapshot(data, stew)["requests"]), 1)
+
+        with patch.object(planner, "_food_choices", side_effect=AssertionError("Unrelated food must not expand")):
+            self.assertEqual(max_craftable(data, 350000), 30)
+            self.assertEqual(max_craftable(data, 50133), 5)
+            sub_wood = planner.isolated_snapshot(data, 350000)
+            self.assertEqual(plan(preview_request(sub_wood, 350000, 7), lightweight=True).recipe_runs(), {302001: 7})
+            sub_equip = planner.isolated_snapshot(data, 50133)
+            # Post-processing expands the chosen single combo (353002: 40 // 20 = 2) from surplus,
+            # while ready_forging picks the best ready combo (353005: 30 // 10 = 3) and capacity mixes 2 + 3 = 5.
+            self.assertEqual(plan(preview_request(sub_equip, 50133, 1), lightweight=True).recipe_runs(), {16: 2})
+            self.assertEqual(next(planner.ready_forging(preview_request(sub_equip, 50133, 1), set())).runs, 3)
+
+        # Disjoint components solve independently inside solve_balance while preserving exact totals.
+        combined = preview_request(preview_request(data, 350000, 7), 50133, 1)
+        result = plan(combined, lightweight=True)
+        self.assertFalse(result.incomplete)
+        self.assertFalse(result.missing)
+        self.assertEqual(result.recipe_runs()[302001], 7)
+        self.assertEqual(result.recipe_runs()[16], 2)
+
+    def test_forge_fill_never_starves_coexisting_ordinary_request(self):
+        # 50045 (recipe 7) and 1200019 share 353002 ingots (5 each).
+        order_rid = TERMINAL_RECIPES[1200019].recipe_id
+        base_stock = {313011: 25, 353002: 10, 702: 1000, 353012: 40}
+        tight = state(base_stock, (50045, 1), (1200019, 1))
+        tight_plan = plan(tight, lightweight=True)
+        self.assertFalse(tight_plan.missing)
+        self.assertEqual(tight_plan.recipe_runs()[7], 1)
+        self.assertEqual(tight_plan.recipe_runs()[order_rid], 1)
+        # Runtime ready_forging also respects the global allocation and protects later 1200019.
+        self.assertEqual(next(planner.ready_forging(tight, set())).runs, 1)
+
+        # Partial surplus (20 ingots -> 5 reserved for 1200019, 15 left for 50045) fills as much as possible (3 slots).
+        partial = state({**base_stock, 353002: 20}, (50045, 1), (1200019, 1))
+        partial_plan = plan(partial, lightweight=True)
+        self.assertFalse(partial_plan.missing)
+        self.assertEqual(partial_plan.recipe_runs()[7], 3)
+        self.assertEqual(partial_plan.recipe_runs()[order_rid], 1)
+        self.assertEqual(next(planner.ready_forging(partial, set())).runs, 3)
+
+        # Full surplus (25 ingots) fills all 4 slots while keeping 5 ingots for 1200019.
+        plenty = state({**base_stock, 353002: 25}, (50045, 1), (1200019, 1))
+        plenty_plan = plan(plenty, lightweight=True)
+        self.assertFalse(plenty_plan.missing)
+        self.assertEqual(plenty_plan.recipe_runs()[7], 4)
+        self.assertEqual(plenty_plan.recipe_runs()[order_rid], 1)
+        self.assertEqual(next(planner.ready_forging(plenty, set())).runs, 4)
+
+        # Under strict shortage (5 ingots total), earlier 50045 still gets its own requested 1 run.
+        scarce = state({**base_stock, 353002: 5}, (50045, 1), (1200019, 1))
+        self.assertEqual(next(planner.ready_forging(scarce, set())).runs, 1)
+
+        # If the optional global fill plan times out, outer limit stays alive and ready_forging falls back to base_runs.
+        outer_limit = opt.TimeLimit(150)
+        with patch.object(planner, "_sub_limit", return_value=opt.TimeLimit(0)):
+            fallback_ready = next(planner.ready_forging(plenty, set(), limit=outer_limit))
+        self.assertFalse(outer_limit.stopped)
+        self.assertEqual((fallback_ready.key, fallback_ready.runs), (7, 1))
+
+        # Ordinary max_craftable lets existing 50045 keep its 1 guaranteed run and yield opportunistic fill slots.
+        only_equip = state({**base_stock, 353002: 20}, (50045, 1))
+        self.assertEqual(max_craftable(only_equip, 1200019), 3)
+
+    def test_forge_fill_preserves_candidate_priority_over_fill_count(self):
+        # 50045 candidates are [7, 8, 19, 6]. Give 2 runs for recipe 7 and 4 runs for recipe 8.
+        stock = {
+            313011: 10,
+            353002: 10,
+            702: 400,
+            353012: 16,
+            313001: 20,
+            353001: 20,
+            700: 800,
+            353007: 32,
+        }
+        data = state(stock, (50045, 1))
+        result = plan(data, lightweight=True)
+        self.assertFalse(result.missing)
+        self.assertEqual([(s.key, s.runs) for s in result.steps], [(7, 2)])
+        ready = next(planner.ready_forging(data, set()))
+        self.assertEqual((ready.key, ready.runs), (7, 2))
+
+    def test_forge_fill_probes_intermediates_up_to_four_slots_without_starving(self):
+        # 50045 qty=1 with 0 ready 313011 and raw 305902 for 4 runs expands 20x 313011 for 4 slots in execution.
+        stock = {353012: 32, 313011: 0, 353002: 20, 702: 800, 305902: 60}
+        result = plan(state(stock, (50045, 1)), executing=True)
+        self.assertFalse(result.missing)
+        self.assertEqual([(s.key, s.runs) for s in result.steps], [(309001, 20)])
+        self.assertEqual(plan(state(stock, (50045, 1)), lightweight=True).recipe_runs(), {7: 4, 309001: 20})
+
+        # Partial raw materials (305902 for 3 runs) fills as much as possible (3 slots -> 15x 313011).
+        partial = state({**stock, 305902: 45}, (50045, 1))
+        self.assertEqual(plan(partial, lightweight=True).recipe_runs(), {7: 3, 309001: 15})
+        self.assertEqual([(s.key, s.runs) for s in plan(partial, executing=True).steps], [(309001, 15)])
+
+        # Coexisting later 1200019 (needs 5x 353002) restricts 50045's intermediate upgrade to 3 slots (15 ingots left).
+        shared = state(stock, (50045, 1), (1200019, 1))
+        shared_plan = plan(shared, lightweight=True)
+        self.assertFalse(shared_plan.missing)
+        self.assertEqual(shared_plan.recipe_runs()[7], 3)
+        self.assertEqual(shared_plan.recipe_runs()[309001], 15)
+        self.assertEqual(shared_plan.recipe_runs()[TERMINAL_RECIPES[1200019].recipe_id], 1)
+
+        # If the upgrade probe times out, the optimal baseline plan is preserved intact without becoming incomplete.
+        with patch.object(planner, "_sub_limit", return_value=opt.TimeLimit(0)):
+            fallback = plan(state(stock, (50045, 1)), lightweight=True)
+            self.assertFalse(fallback.incomplete)
+            self.assertEqual(fallback.status, "optimal")
+            self.assertEqual(fallback.recipe_runs(), {7: 1, 309001: 5})
+
+        # Unready earlier equipment's opportunistic 4-slot fill must not hide a later immediately ready equipment order.
+        mixed = state(
+            {313011: 0, 305902: 60, 353002: 100, 702: 800, 353012: 40, 313002: 5, 706: 400},
+            (50045, 1),
+            (50140, 1),
+        )
+        self.assertEqual([(s.item, s.key, s.runs) for s in planner.ready_forging(mixed, set())], [(50140, 18, 1)])
+        locked_plan = plan(mixed, unavailable={8}, lightweight=True)
+        self.assertFalse(locked_plan.missing)
+        self.assertEqual(locked_plan.recipe_runs(), {7: 3, 18: 1, 309001: 15})
+        self.assertEqual([(s.item, s.key, s.runs) for s in planner.ready_forging(mixed, {8})], [(50140, 18, 1)])
+        # Even with extra non-shared inputs, 50140's opportunistic fill still respects 50045's global reservation.
+        extra = state(
+            {313011: 0, 305902: 60, 353002: 100, 702: 800, 353012: 40, 313002: 20, 706: 1600},
+            (50045, 1),
+            (50140, 1),
+        )
+        self.assertEqual([(s.item, s.key, s.runs) for s in planner.ready_forging(extra, {8})], [(50140, 18, 1)])

@@ -4,6 +4,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import combinations
 
+from .limits import TimeLimit
+
 
 @dataclass(frozen=True)
 class BalanceGroup:
@@ -14,6 +16,39 @@ class BalanceGroup:
     variants: tuple[Counter, ...]
     restricted: bool = False
     exclusive: tuple[frozenset, ...] = ()
+
+
+def _split_components(groups):
+    """Partition groups into disjoint connected components, preserving local order."""
+    n = len(groups)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owner = {}
+    for idx, group in enumerate(groups):
+        root = find(idx)
+        keys = [group.item]
+        for costs in group.variants:
+            keys.extend(costs)
+        for lock in group.exclusive:
+            keys.extend(lock)
+        for key in keys:
+            other = owner.get(key)
+            if other is None:
+                owner[key] = root
+            else:
+                other_root = find(other)
+                if other_root != root:
+                    parent[other_root] = root
+    buckets = defaultdict(list)
+    for idx in range(n):
+        buckets[find(idx)].append(idx)
+    return sorted(buckets.values(), key=len)
 
 
 @dataclass
@@ -98,6 +133,64 @@ def solve_balance(
     """
     if not balance_only:
         raise ValueError("use solve for timed problems")
+    if len(groups) > 1 and not cards:
+        components = _split_components(groups)
+        if len(components) > 1:
+            return _solve_components(
+                groups,
+                components,
+                stock,
+                limit,
+                licensed=licensed,
+                exact_only=exact_only,
+                first_feasible=first_feasible,
+            )
+    return _solve_component(
+        groups,
+        stock,
+        limit,
+        cards=cards,
+        licensed=licensed,
+        exact_only=exact_only,
+        first_feasible=first_feasible,
+    )
+
+
+def _solve_components(groups, components, stock, limit, *, licensed, exact_only, first_feasible):
+    counts = {}
+    missing = Counter()
+    statuses = []
+    for idx, comp in enumerate(components):
+        sub = [groups[i] for i in comp]
+        comp_limit = limit
+        left = len(components) - idx
+        if left > 1 and (remaining := limit.remaining_ms()) is not None:
+            comp_limit = TimeLimit(remaining / left, cancel=limit.reached)
+        res = _solve_component(
+            sub,
+            stock,
+            comp_limit,
+            cards=(),
+            licensed=licensed,
+            exact_only=exact_only,
+            first_feasible=first_feasible,
+        )
+        if res is None:
+            return None
+        for (pos, variant), qty in res.counts.items():
+            counts[comp[pos], variant] = qty
+        missing.update(res.missing)
+        statuses.append((res.status, bool(res.missing)))
+    if any(status != "optimal" and has_missing for status, has_missing in statuses) or (
+        not missing and any(status != "optimal" for status, _ in statuses)
+    ):
+        status = "feasible"
+    else:
+        status = "optimal"
+    return BalanceResult(counts, missing, (), status)
+
+
+def _solve_component(groups, stock, limit, *, cards, licensed, exact_only, first_feasible):
     best = None
     score = None
     possible = Counter(stock)
@@ -189,6 +282,9 @@ def solve_balance(
             ]
             if not families:
                 search(pos + 1, pool, demand, missing, counts, locks, runs)
+                return
+            lower += amount
+            if score and prefix == score[:3] and lower >= score[3]:
                 return
         for direct in [True, False] if exact and len(options) > 1 and ready != free else [False]:
             for family in families:
